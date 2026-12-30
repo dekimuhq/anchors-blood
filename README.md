@@ -1,12 +1,13 @@
-# anchors-blood
+# anchors-blood (experimental)
 
-An **experimental** [Blood](https://github.com/anomalyco/blood) verifier for
+> **Experimental. Do not use this in production.** Blood is in early pre-alpha, its
+> standard-library cryptography is unaudited, and this verifier comes with no compatibility or
+> maintenance promise. For real verification use the reference TypeScript packages in
+> [dekimuhq/anchors](https://github.com/dekimuhq/anchors).
+
+A [Blood](https://github.com/anomalyco/blood) verifier for
 [Anchors](https://github.com/dekimuhq/anchors) receipts (`ar.*`, envelope v2). It checks one
 thing: the Ed25519 envelope signature.
-
-> Do not use this in production. Blood is in early pre-alpha and its standard-library
-> cryptography is unaudited. For real verification use the reference TypeScript packages in
-> [dekimuhq/anchors](https://github.com/dekimuhq/anchors).
 
 ## What it does not check
 
