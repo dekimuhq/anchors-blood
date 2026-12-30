@@ -1,0 +1,222 @@
+namespace anchors_blood
+
+/// Experimental Anchors (ar.*) envelope v2 verifier: the Ed25519 envelope signature only.
+/// Anything it cannot canonicalize exactly is refused rather than guessed at.
+pub struct Refused { why: str }
+
+pub const MAX_BYTES: u64 = 1048576
+
+struct Member { key: str, out: str }
+
+fn ascii(s: str) fails { Refused } {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128 { fail Refused { why: "non-ascii (no NFC available)" } }
+    }
+}
+
+fn digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        if s.byte(i) < 48 || s.byte(i) > 57 { return false }
+    }
+    true
+}
+
+fn hex(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn quote(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push_str("\\\"") }
+        else if b == 92 { out.push_str("\\\\") }
+        else if b == 8 { out.push_str("\\b") }
+        else if b == 9 { out.push_str("\\t") }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 12 { out.push_str("\\f") }
+        else if b == 13 { out.push_str("\\r") }
+        else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(hex(b / 16))
+            out.push_byte(hex(b % 16))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte(34)
+}
+
+/// Integers only, within 2^53, no leading zero, no "-0": the raw token is then what JS prints.
+fn number(raw: [u8]) fails { Refused } {
+    let start: u64 = if raw[0] == 45 { 1 } else { 0 }
+    let n = raw.len - start
+    if n == 0 || n > 15 { fail Refused { why: "number out of range" } }
+    if raw[start] == 48 && (n > 1 || start == 1) { fail Refused { why: "number form" } }
+    for i in start..raw.len {
+        if raw[i] < 48 || raw[i] > 57 { fail Refused { why: "non-integer number" } }
+    }
+}
+
+/// `top` applies the envelope's signed-out field rules.
+fn canon(c: std.json.Cursor, top: bool, depth: u64) -> str fails { std.json.Bad, Refused, std.Malformed } {
+    if depth > 32 { fail Refused { why: "too deep" } }
+    let kind = c.kind()?
+    let out = std.bytes.Bytes.new()
+    match kind {
+        .Object => {
+            let cur = c
+            let members: Vec<Member> = []
+            while cur.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                ascii(key)?
+                if digits(key) { fail Refused { why: "all-digit key" } }
+                if key == "__proto__" { fail Refused { why: "reserved key" } }
+                let zeroed = top && (key == "anchor" || key == "sig" || key == "countersig" || key == "tsa")
+                let checked = canon(f.value, false, depth + 1)?
+                // Signed-out members: zeroed ones are signed as null, excluded ones not at all.
+                let excluded = top && (key == "incl" || key == "sig2")
+                let value = if zeroed { "null".clone() } else if excluded { "".clone() } else { checked }
+                members.push(Member { key: key.clone(), out: value })
+            }
+            if top {
+                for z in ["anchor", "sig", "countersig", "tsa"] {
+                    let seen = false
+                    for m in members {
+                        if m.key == z { seen = true }
+                    }
+                    if !seen { members.push(Member { key: z.clone(), out: "null".clone() }) }
+                }
+            }
+            members.sort_by { a, b => a.key.cmp(b.key) }
+            for i in 1..members.len() {
+                if members[i - 1].key == members[i].key { fail Refused { why: "duplicate key" } }
+            }
+            out.push_byte(123)
+            let first = true
+            for m in members {
+                if m.out.is_empty() { continue }
+                if !first { out.push_byte(44) }
+                first = false
+                quote(m.key, mut out)
+                out.push_byte(58)
+                out.push_str(m.out)
+            }
+            out.push_byte(125)
+        }
+        .Array => {
+            let cur = c
+            out.push_byte(91)
+            let first = true
+            while cur.next_elem()? is .Some(e) {
+                if !first { out.push_byte(44) }
+                first = false
+                out.push_str(canon(e, false, depth + 1)?)
+            }
+            out.push_byte(93)
+        }
+        .Str => {
+            let s = c.as_str()?
+            ascii(s)?
+            quote(s, mut out)
+        }
+        .Number => {
+            let raw = c.raw()?
+            number(raw)?
+            out.push_bytes(raw)
+        }
+        .Bool => { out.push_str(if c.as_bool()? { "true" } else { "false" }) }
+        .Null => { out.push_str("null") }
+    }
+    out.to_str()?
+}
+
+fn to32(v: Vec<u8>) -> [u8; 32] fails { Refused } {
+    if v.len() != 32 { fail Refused { why: "key length" } }
+    let k: [u8; 32] = [0; 32]
+    for i in 0..32 { k[i] = v[i] }
+    k
+}
+
+fn space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+/// The whole input must be one JSON value: nothing before or after it but JSON whitespace.
+fn whole(bytes: [u8], value: [u8]) fails { Refused } {
+    let start: u64 = loop (i: u64 = 0) {
+        if i < bytes.len && space(bytes[i]) { continue(i + 1) } else { break i }
+    }
+    let end: u64 = loop (i: u64 = bytes.len) {
+        if i > start && space(bytes[i - 1]) { continue(i - 1) } else { break i }
+    }
+    if end - start != value.len { fail Refused { why: "trailing content" } }
+}
+
+fn check(receipt: str, public_key: str) -> bool fails { std.json.Bad, Refused, std.Malformed } {
+    if receipt.len() > MAX_BYTES { fail Refused { why: "too large" } }
+    let bytes = std.bytes.of_str(receipt)
+    let r = std.json.Cursor.new(bytes)
+    whole(bytes, r.raw()?)?
+    let msg = std.bytes.of_str(canon(r, true, 0)?)
+    if r.field("v")?.as_u64()? != 2 { fail Refused { why: "only envelope v2" } }
+    if r.opt_str("sig_alg")? is .Some(alg) {
+        if alg != "ed25519" { fail Refused { why: "unsupported signature algorithm" } }
+    }
+    // A receipt that demands a stronger signature must never pass on Ed25519 alone.
+    if r.opt_str("sig_min_alg")? is .Some(min) {
+        if min != "ed25519" { fail Refused { why: "requires a stronger signature" } }
+    }
+    if !r.field("iss_key")?.as_str()?.starts_with("ed25519:") {
+        fail Refused { why: "unsupported key type" }
+    }
+    let pk = to32(std.enc.base64_decode_vec(std.bytes.of_str(public_key), .UrlNoPad)?)?
+    let sig = std.enc.base64_decode_vec(std.bytes.of_str(r.field("sig")?.as_str()?), .UrlNoPad)?
+    if sig.len() != 64 { return false }
+    match std.crypto.ed25519_verify_bytes(pk, msg, sig) {
+        .Valid => true,
+        .Invalid => false,
+    }
+}
+
+pub enum Verdict { Valid, Invalid, Refused }
+
+/// `public_key` is the issuer's raw 32-byte Ed25519 key, base64url without padding.
+/// The caller decides which key to trust; the receipt's own `iss_key` is not trusted.
+pub fn verify(receipt: str, public_key: str) -> Verdict {
+    let result: Option<bool> = try check(receipt, public_key)
+    match result {
+        .Some(ok) => if ok { .Valid } else { .Invalid },
+        .None => .Refused,
+    }
+}
+
+pub fn word(receipt: str, public_key: str) -> str {
+    match verify(receipt, public_key) {
+        .Valid => "valid".clone(),
+        .Invalid => "invalid".clone(),
+        .Refused => "refused".clone(),
+    }
+}
+
+/// Exit code: 0 valid, 1 invalid, 2 refused or unreadable.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: anchors-verify <public-key-base64url> <receipt.json>") catch {
+                std.sys.IoError { } => {}
+            }
+            return 2
+        }
+        let doc: Option<str> = try std.sys.Fs.read_text(args[1])
+        let code: u8 = match doc {
+            .None => 2,
+            .Some(text) => match verify(text, args[0]) {
+                .Valid => 0,
+                .Invalid => 1,
+                .Refused => 2,
+            },
+        }
+        let line = if code == 0 { "valid\n" } else if code == 1 { "invalid\n" } else { "refused\n" }
+        std.sys.Stdio.write_out(std.bytes.of_str(line)) catch { std.sys.IoError { } => {} }
+        code
+    }
+}
