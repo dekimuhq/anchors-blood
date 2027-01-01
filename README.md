@@ -35,7 +35,7 @@ over 1 MiB. Receipts with a `sig_min_alg` other than `ed25519` are refused too.
 
 ## Use
 
-Needs Blood 0.0.28 and Clang 16 or newer.
+Needs Blood 0.0.30 and Clang 16 or newer.
 
 ```sh
 blood build -o anchors-verify
